@@ -46,8 +46,10 @@ $boot = [System.IO.File]::ReadAllBytes("$BUILD\boot.bin")
 $kernel = [System.IO.File]::ReadAllBytes("$BUILD\kernel.bin")
 
 if ($boot.Length -ne 512) { throw "boot.bin must be 512 bytes, got $($boot.Length)" }
+# boot.asm loads KERNEL_SECTORS=64 sectors (32768 bytes) of the kernel
+if ($kernel.Length -gt 32768) { throw "kernel.bin is $($kernel.Length) bytes, max is 32768 (64 sectors)" }
 
-$img = New-Object byte[] (512 * 1024)   # 1 MB image
+$img = New-Object byte[] (1024 * 1024)  # 1 MB image
 [Array]::Copy($boot, 0, $img, 0, 512)
 # kernel starts at LBA sector 2 = byte offset 1024 (matches boot.asm KERNEL_LBA_START)
 [Array]::Copy($kernel, 0, $img, 1024, $kernel.Length)

@@ -10,7 +10,7 @@
 [BITS 16]
 [ORG 0x7C00]
 
-KERNEL_SECTORS   equ 30          ; секторов ядра (с запасом)
+KERNEL_SECTORS   equ 64          ; секторов ядра (32 КБ, с большим запасом)
 KERNEL_LBA_START equ 2           ; ядро начинается с LBA-сектора 2
 KERNEL_LOAD_SEG  equ 0x1000      ; сегмент записи ядра
 KERNEL_LOAD_OFF  equ 0x0000      ; => физ. адрес 0x10000
@@ -42,7 +42,7 @@ start:
     mov word [dap_segment], KERNEL_LOAD_SEG
     mov dword [dap_lba_low], KERNEL_LBA_START
     mov dword [dap_lba_high], 0
-    mov byte [dap_count], KERNEL_SECTORS
+    mov word [dap_count], KERNEL_SECTORS
 
     DBG 'L'
 .read:
@@ -143,7 +143,7 @@ long_mode:
     ; ---------- копирование ядра 0x10000 -> 0x100000 ----------
     mov rsi, 0x10000             ; откуда
     mov rdi, 0x100000            ; куда
-    mov rcx, KERNEL_SECTORS * 512 ; 30 * 512 = 15360 байт
+    mov rcx, KERNEL_SECTORS * 512 ; 64 * 512 = 32768 байт
     cld                          ; убедиться, что DF=0 (forward copy)
     rep movsb
 
@@ -203,13 +203,13 @@ CODE64_SEL  equ gdt_code64 - gdt_start
 ;  DAP (Disk Address Packet)
 ; ===================================================================
 dap:
-    db 0x10                      ; size
-    db 0                         ; reserved
-dap_count:    db 0               ; sectors
-dap_offset:   dw 0
-dap_segment:  dw 0
-dap_lba_low:  dd 0
-dap_lba_high: dd 0
+    db 0x10                      ; +0  size of packet (16 bytes)
+    db 0                         ; +1  reserved
+dap_count:    dw 0               ; +2  sectors (WORD по спецификации!)
+dap_offset:   dw 0               ; +4  offset буфера
+dap_segment:  dw 0               ; +6  сегмент буфера
+dap_lba_low:  dd 0               ; +8  LBA (младшие 32 бита)
+dap_lba_high: dd 0               ; +12 LBA (старшие 32 бита)
 
 ; ===================================================================
     times 510 - ($ - $$) db 0
