@@ -107,7 +107,7 @@ void vga_puts_len(const char *s, size_t len)
 /* отладочный вывод одного символа через порт 0xE9 (QEMU isa-debugcon) */
 void dbg_char(char c)
 {
-    __asm__ volatile ("outb %0, %1" :: "a"(c), "Nd"(0xE9));
+    __asm__ volatile ("outb %%al, %%dx" :: "a"(c), "d"((uint16_t)0xE9) : "memory");
 }
 
 /* напечатать строку без перевода строки */

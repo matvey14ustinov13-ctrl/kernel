@@ -133,7 +133,9 @@ pm_entry:
 [BITS 64]
 long_mode:
     DBG '6'
-    mov ax, DATA_SEL
+    
+    ; в 64-битном режиме сегментные регистры DS/ES/SS должны быть нулевыми
+    xor ax, ax
     mov ds, ax
     mov es, ax
     mov ss, ax
@@ -142,7 +144,10 @@ long_mode:
     mov rsi, 0x10000             ; откуда
     mov rdi, 0x100000            ; куда
     mov rcx, KERNEL_SECTORS * 512 ; 30 * 512 = 15360 байт
+    cld                          ; убедиться, что DF=0 (forward copy)
     rep movsb
+
+    DBG 'C'                      ; copy done
 
     ; ---------- прыжок в ядро ----------
     DBG 'K'
