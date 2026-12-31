@@ -217,11 +217,16 @@ static int kbd_shift = 0;
 static int kbd_caps = 0;
 static int kbd_extended = 0;
 
+/* кооперативный планировщик из Rust (sched.rs): передаём управление
+ * сервисным потокам, пока ждём нажатия клавиши */
+extern void sched_yield(void);
+
 /* прочитать один сканкод (блокирующее ожидание) */
 static uint8_t kbd_read_scancode(void)
 {
     while ((inb(KBD_STATUS_PORT) & 0x01) == 0) {
-        /* ждём, пока в буфере контроллера появится байт */
+        /* ждём байт в буфере контроллера, попутно даём работать сервисам */
+        sched_yield();
     }
     return inb(KBD_DATA_PORT);
 }

@@ -12,6 +12,9 @@
 
 use core::panic::PanicInfo;
 
+mod init;
+mod sched;
+
 // ---------- extern "C" функции из kernel.c ----------
 extern "C" {
     fn vga_init();
@@ -45,7 +48,14 @@ fn panic(_info: &PanicInfo) -> ! {
 }
 
 // ---------- печать строки (rust-строка, длина передаётся явно) ----------
-unsafe fn print(s: &str) {
+pub(crate) unsafe fn print(s: &str) {
+    unsafe {
+        vga_puts_slice(s.as_bytes());
+    }
+}
+
+/// Печать байтового среза (без паник и bounds-check).
+pub(crate) unsafe fn vga_puts_slice(s: &[u8]) {
     unsafe {
         vga_puts_len(s.as_ptr(), s.len());
     }
@@ -54,12 +64,12 @@ unsafe fn print(s: &str) {
 // ---------- безопасная работа с байтовыми срезами без паник ----------
 
 #[inline(always)]
-fn byte_at(s: &[u8], i: usize) -> u8 {
+pub(crate) fn byte_at(s: &[u8], i: usize) -> u8 {
     unsafe { *s.as_ptr().add(i) }
 }
 
 #[inline(always)]
-fn subslice(s: &[u8], start: usize, end: usize) -> &[u8] {
+pub(crate) fn subslice(s: &[u8], start: usize, end: usize) -> &[u8] {
     unsafe {
         if start >= end || end > s.len() {
             return &[];
@@ -69,7 +79,7 @@ fn subslice(s: &[u8], start: usize, end: usize) -> &[u8] {
 }
 
 #[inline(always)]
-fn suffix(s: &[u8], start: usize) -> &[u8] {
+pub(crate) fn suffix(s: &[u8], start: usize) -> &[u8] {
     unsafe {
         if start >= s.len() {
             return &[];
@@ -78,7 +88,7 @@ fn suffix(s: &[u8], start: usize) -> &[u8] {
     }
 }
 
-fn ascii_eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ascii_eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -100,14 +110,14 @@ fn ascii_eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-fn starts_with_ignore_case(s: &[u8], prefix: &[u8]) -> bool {
+pub(crate) fn starts_with_ignore_case(s: &[u8], prefix: &[u8]) -> bool {
     if s.len() < prefix.len() {
         return false;
     }
     ascii_eq_ignore_case(subslice(s, 0, prefix.len()), prefix)
 }
 
-fn trim(s: &[u8]) -> &[u8] {
+pub(crate) fn trim(s: &[u8]) -> &[u8] {
     let mut start = 0usize;
     while start < s.len() && (byte_at(s, start) == b' ' || byte_at(s, start) == b'\t') {
         start += 1;
@@ -172,6 +182,9 @@ unsafe fn execute_command(line: &[u8]) {
             print("  version   - kernel version\n");
             print("  echo TEXT - print TEXT\n");
             print("  hex NUM   - print NUM in hex (0x.. or decimal)\n");
+            print("  services  - list init services\n");
+            print("  service   - service [list|start|stop|restart] NAME\n");
+            print("  stats     - scheduler/services statistics\n");
             print("  reboot    - reboot machine\n");
         }
     } else if ascii_eq_ignore_case(cmd, b"clear") {
@@ -182,7 +195,7 @@ unsafe fn execute_command(line: &[u8]) {
     } else if ascii_eq_ignore_case(cmd, b"version") {
         unsafe {
             vga_set_color(ATTR_GREEN);
-            print("kernel v0.2 (Rust + C + asm, no_std, amd64)\n");
+            print("kernel v0.3 (Rust + C + asm, no_std, amd64)\n");
             vga_set_color(ATTR_WHITE);
         }
     } else if ascii_eq_ignore_case(cmd, b"echo") {
@@ -208,6 +221,23 @@ unsafe fn execute_command(line: &[u8]) {
                 print("hex: invalid number\n");
                 vga_set_color(ATTR_WHITE);
             },
+        }
+    } else if ascii_eq_ignore_case(cmd, b"services") {
+        unsafe {
+            init::cmd_services();
+        }
+    } else if ascii_eq_ignore_case(cmd, b"service") {
+        unsafe {
+            init::cmd_service(b"");
+        }
+    } else if starts_with_ignore_case(cmd, b"service ") {
+        let arg = suffix(cmd, 8);
+        unsafe {
+            init::cmd_service(arg);
+        }
+    } else if ascii_eq_ignore_case(cmd, b"stats") {
+        unsafe {
+            init::cmd_stats();
         }
     } else if ascii_eq_ignore_case(cmd, b"reboot") {
         unsafe {
@@ -253,7 +283,14 @@ pub extern "C" fn kmain() -> ! {
 
         dbg_char(b'5');
         vga_set_color(ATTR_WHITE);
-        print("Type 'help' for available commands.\n\n");
+        print("\n");
+
+        // Встроенный init: планировщик потоков + менеджер сервисов.
+        sched::init();
+        init::init_boot();
+
+        vga_set_color(ATTR_WHITE);
+        print("\nType 'help' for available commands.\n\n");
 
         loop {
             vga_set_color(ATTR_GREEN);
