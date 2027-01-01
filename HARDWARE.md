@@ -79,15 +79,10 @@ qemu-system-x86_64 -drive format=raw,file=os.img -debugcon file:debug.log -d int
 - **B**: Boot sector начат
 - **L**: Начало чтения ядра с диска
 - **D**: Ядро прочитано (int 13h)
-- **P**: Включение Protected Mode
-- **M**: Protected Mode активен
-- **T**: Таблицы страниц построены
-- **G**: Paging включён (Long Mode)
-- **6**: 64-битный режим
-- **C**: Ядро скопировано в 0x100000
 - **K**: Переход в ядро (0x100000)
 - **E**: entry.asm запущен
 - **1-6**: Этапы инициализации kmain (Rust), включая старт init и shlang shell
+- Итоговый маркер успешной загрузки: `BLDKE123456` (далее идут `[heartbeat] tick`)
 
 ### Встроенный init (аналог systemd)
 

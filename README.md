@@ -226,7 +226,7 @@ qemu-system-x86_64 -drive format=raw,file=os.img -debugcon file:debug.log
 ```
 
 Маркеры, выводимые в порт `0xE9` (файл `debug.log`), см. в [HARDWARE.md](HARDWARE.md).
-При успешной загрузке в логе будет строка вида `BLDPMTG6CKE12345`.
+При успешной загрузке в логе будет строка вида `BLDKE123456`.
 
 ## Структура проекта
 

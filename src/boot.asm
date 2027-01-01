@@ -87,7 +87,6 @@ start:
     DBG 'D'
 
     ; ---------- protected mode ----------
-    DBG 'P'
     lgdt [gdt_desc]
     mov eax, cr0
     or  eax, 1
@@ -109,7 +108,6 @@ start:
 ; ===================================================================
 [BITS 32]
 pm_entry:
-    DBG 'M'
     mov ax, DATA_SEL
     mov ds, ax
     mov es, ax
@@ -139,7 +137,6 @@ pm_entry:
     inc ecx
     cmp ecx, 512
     jb .build_pd
-    DBG 'T'
 
     ; ---------- включение PAE + EFER.LME + paging ----------
     mov eax, cr4
@@ -159,14 +156,11 @@ pm_entry:
     or  eax, 0x00010000          ; WP (разрешить запись в код)
     mov cr0, eax
 
-    DBG 'G'
     jmp CODE64_SEL:long_mode
 
 ; ===================================================================
 [BITS 64]
 long_mode:
-    DBG '6'
-    
     ; в 64-битном режиме сегментные регистры DS/ES/SS должны быть нулевыми
     xor ax, ax
     mov ds, ax
@@ -179,8 +173,6 @@ long_mode:
     mov rcx, KERNEL_SECTORS * 512 ; 256 * 512 = 131072 байт
     cld                          ; убедиться, что DF=0 (forward copy)
     rep movsb
-
-    DBG 'C'                      ; copy done
 
     ; ---------- прыжок в ядро ----------
     DBG 'K'
@@ -243,5 +235,19 @@ sectors_left:   dw 0             ; сколько секторов остало�
 buf_seg:        dw 0             ; сегмент текущего буфера
 
 ; ===================================================================
+;  Таблица разделов MBR (446..509)
+;  Один активный раздел (Linux, 0x83) с LBA 1 на 2047 секторов (1 МБ).
+;  BIOS загружает код из LBA 0, а не VBR раздела. Валидная таблица
+;  разделов нужна, чтобы прошивки/ОС распознавали флешку как диск.
+; ===================================================================
+    times 446 - ($ - $$) db 0
+    db 0x80                      ; bootable
+    db 0x00, 0x02, 0x00          ; CHS start: head 0, sector 2, cyl 0 (LBA 1)
+    db 0x83                      ; тип раздела: Linux
+    db 0xFE, 0xFF, 0xFF          ; CHS end (LBA-only)
+    dd 1                         ; LBA start
+    dd 2047                      ; секторов в разделе
+    times 48 db 0                ; остальные 3 записи пустые
+
     times 510 - ($ - $$) db 0
     dw 0xAA55
