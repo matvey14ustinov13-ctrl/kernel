@@ -13,6 +13,7 @@ cd "$SCRIPT_DIR"
 NASM="nasm"
 CLANG="clang"
 LDD="ld.lld"
+LLDLINK="${LLDLINK:-lld-link}"
 RUSTC="rustc"
 
 SRC="src"
@@ -44,6 +45,14 @@ if [ -z "$CORE" ] || [ -z "$ALLOC" ] || [ -z "$BUILTINS" ]; then
     exit 1
 fi
 $LDD --entry=_start -T "$SCRIPT_DIR/linker.ld" --gc-sections --oformat=binary -o "$BUILD/kernel.bin" "$BUILD/entry.o" "$BUILD/kernel.obj" "$BUILD/kmain.obj" $CORE $ALLOC $BUILTINS
+
+echo "==> Building UEFI loader (BOOTX64.EFI)"
+$CLANG --target=x86_64-pc-windows-msvc -ffreestanding -fno-builtin \
+    -fno-stack-protector -fno-exceptions -fno-unwind-tables \
+    -fno-asynchronous-unwind-tables -mno-red-zone \
+    -c "uefi/loader.c" -o "$BUILD/loader.obj"
+$LLDLINK /nologo /subsystem:efi_application /entry:efi_main /machine:x64 \
+    /nodefaultlib /out:"$BUILD/BOOTX64.EFI" "$BUILD/loader.obj"
 
 echo "==> Building os.img"
 BOOT_SIZE=$(wc -c < "$BUILD/boot.bin")

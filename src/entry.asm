@@ -24,6 +24,7 @@ global _start
 extern kmain
 
 _start:
+    cli                         ; на всякий случай: IDT в ядре нет
     ; ставим стек
     mov rsp, STACK_TOP
     mov rbp, rsp

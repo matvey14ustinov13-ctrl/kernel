@@ -1,8 +1,10 @@
 # Simple Kernel (Rust + C + asm)
 
 Минималистичное учебное ядро для **x86_64**, написанное на Rust, C и ассемблере (NASM).
-Загружается через Legacy BIOS (INT 13h CHS), переводит процессор в 64-битный Long Mode
-и запускает интерактивный shell на языке **shlang** (отдельный проект
+Поддерживает современную загрузку **UEFI/GPT/ESP** (собственный EFI-загрузчик
+`uefi/loader.c`, GOP-фреймбуфер) и совместимую загрузку через Legacy BIOS
+(INT 13h CHS). Переводит процессор в 64-битный Long Mode и запускает
+интерактивный shell на языке **shlang** (отдельный проект
 [`matvey14ustinov13-ctrl/shlang`](https://github.com/matvey14ustinov13-ctrl/shlang),
 подключён как git-сабмодуль `shlang/`).
 
@@ -28,9 +30,10 @@ Hello from script
 
 ## Возможности
 
+- Загрузка через **UEFI**: `BOOTX64.EFI` на ESP (GPT/FAT32), GOP, `ExitBootServices`, передача фреймбуфера через `boot_info` по `0x120000`
 - Загрузка через **Legacy BIOS** (собственный boot sector, INT 13h CHS: AH=08h + AH=02h; работает с raw-диском/USB и El Torito ISO)
-- Переход **Real Mode → Protected Mode → Long Mode (amd64)**
-- Текстовый вывод через **VGA** (80x25, `0xB8000`) с аппаратным курсором
+- Переход **Real Mode → Protected Mode → Long Mode (amd64)** в BIOS-пути; UEFI уже стартует в Long Mode
+- Вывод: **GOP linear framebuffer** с встроенным CP866-шрифтом 8×16 в UEFI и **VGA text** (80x25, `0xB8000`) в Legacy-режиме
 - Ввод с **PS/2 клавиатуры** (опрос портов `0x60`/`0x64`, scancode set 1, Shift/CapsLock, Backspace)
 - **Встроенный init** — упрощённый аналог systemd: кооперативные потоки ядра,
   сервисы с политиками перезапуска (`no` / `on-failure` / `always`), лимит
@@ -199,24 +202,34 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 bash build.sh
 ```
 
-Результат сборки — образ **`os.img`** (1 МБ): загрузочный сектор в LBA 1,
-ядро начиная с LBA 2 (смещение 1024 байта), максимум 256 секторов (128 КБ).
-Загрузчик читает ядро через CHS (`INT 13h` AH=08h/02h), поэтому образ одинаково
-работает как raw-диск/USB и в El Torito-эмуляции (ISO собирается в проекте
-[`solOS`](https://github.com/matvey14ustinov13-ctrl/solOS)).
+Результат сборки:
+
+- **`os.img`** (1 МБ) — Legacy BIOS-образ: загрузочный сектор в LBA 1,
+  ядро начиная с LBA 2 (смещение 1024 байта), максимум 256 секторов (128 КБ).
+  Загрузчик читает ядро через CHS (`INT 13h` AH=08h/02h), поэтому образ одинаково
+  работает как raw-диск/USB и в El Torito-эмуляции.
+- **`build/kernel.bin`** — плоский бинарник ядра для BIOS и UEFI.
+- **`build/BOOTX64.EFI`** — UEFI-приложение/загрузчик для ESP.
+
+Готовый GPT/ESP-образ для UEFI и гибридный ISO собирает проект
+[`solOS`](https://github.com/matvey14ustinov13-ctrl/solOS).
 Ядро собирается с `-C opt-level=z`, линкуется с `--gc-sections` и rlib-библиотеками
-`core`, `alloc`, `compiler_builtins`; текущий размер — около 65 КБ.
+`core`, `alloc`, `compiler_builtins`; текущий размер — около 70 КБ.
 
 ## Запуск
+
+Legacy BIOS:
 
 ```bash
 qemu-system-x86_64 -drive format=raw,file=os.img
 ```
 
-или скриптом:
+UEFI (OVMF; в проекте solOS есть `run.ps1 -Uefi` / `run.sh --uefi`):
 
 ```bash
-bash run.sh
+qemu-system-x86_64 \
+  -drive if=pflash,format=raw,readonly=on,file=OVMF_CODE.fd \
+  -drive format=raw,file=solOS-uefi.img
 ```
 
 ### Отладка
@@ -232,16 +245,21 @@ qemu-system-x86_64 -drive format=raw,file=os.img -debugcon file:debug.log
 
 ```
 src/
-  boot.asm    — загрузочный сектор: CHS-чтение ядра (256 секторов),
-                переход в Protected/Long Mode
-  entry.asm   — 64-битная точка входа, вызов kmain, thread_switch/thread_trampoline
-  kernel.c    — аппаратный слой: VGA, порты, PS/2 клавиатура, reboot
-  kmain.rs    — ядро на Rust: инициализация, KernelHost для shlang, shell
-  heap.rs     — bump-аллокатор для alloc (0x150000–0x188000)
-  sched.rs    — кооперативный планировщик потоков ядра
-  init.rs     — встроенный init: менеджер сервисов и демо-сервисы
-shlang/       — git-сабмодуль: язык shell-скриптов (Rust, core+alloc)
-linker.ld     — размещение ядра по адресу 0x100000
+  boot.asm      — Legacy boot sector: CHS-чтение ядра (256 секторов),
+                  переход в Protected/Long Mode, MBR-таблица разделов
+  entry.asm     — 64-битная точка входа, вызов kmain, thread_switch/trampoline
+  kernel.c      — аппаратный слой: GOP/VGA-консоль, шрифт CP866, PS/2, reboot
+  font8x16.h    — растровый шрифт 8×16 CP866 для фреймбуфера
+  bootinfo.h    — структура данных UEFI-загрузчик → ядро
+  kmain.rs      — ядро на Rust: инициализация, KernelHost для shlang, shell
+  heap.rs       — bump-аллокатор для alloc (0x150000–0x188000)
+  sched.rs      — кооперативный планировщик потоков ядра
+  init.rs       — встроенный init: менеджер сервисов и демо-сервисы
+uefi/
+  loader.c      — минимальный UEFI-загрузчик (GOP + SimpleFileSystem + ExitBootServices)
+  efi.h         — минимальные определения UEFI
+shlang/         — git-сабмодуль: язык shell-скриптов (Rust, core+alloc)
+linker.ld       — размещение ядра по адресу 0x100000
 build.ps1     — сборка под Windows
 build.sh      — сборка под Linux/macOS
 run.sh        — запуск в QEMU
@@ -256,15 +274,22 @@ HARDWARE.md   — аппаратные требования, карта памя
 | `0x00040000–0x00060000` | Временная область загрузки ядра (128 КБ, 256 секторов) |
 | `0x00020000–0x00022000` | Таблицы страниц (PML4, PDPT, PD) |
 | `0x00080000` | Стек Protected Mode на время загрузки (растёт вниз) |
-| `0x000B8000` | VGA текстовый буфер (80x25) |
-| `0x00100000–0x00120000` | Ядро (до 128 КБ; текущий размер ~65 КБ) |
+| `0x000B8000` | VGA текстовый буфер (80x25; только Legacy-режим) |
+| `0x00100000–0x00120000` | Ядро (до 128 КБ; текущий размер ~70 КБ) |
+| `0x00120000–0x00121000` | `solos_boot_info` от UEFI-загрузчика (GOP-адрес, маски, размеры) |
 | `0x00140000–0x00150000` | Стеки сервисных потоков (7 × 8 КБ) |
 | `0x00150000–0x00188000` | Куча `alloc` (bump-аллокатор, 224 КБ) |
 | `0x00190000` | Вершина стека главного потока (растёт вниз) |
 
+В UEFI-режиме загрузчик дополнительно резервирует всю область
+`0x100000–0x190000` через `AllocatePages`, чтобы фиксированные куча/стеки/ядро
+не пересекались с данными прошивки.
+
 ## Ограничения
 
-- Только Legacy BIOS, без UEFI
+- UEFI-загрузчик пока не читает ACPI/USB HID: ввод остаётся через PS/2-эмуляцию
+  (на QEMU и многих платах работает; на чистом UEFI без legacy USB-эмуляции
+  потребуется USB HID-драйвер)
 - Нет прерываний: клавиатура опрашивается, переключение потоков кооперативное
 - Нет вытеснения по таймеру: сервис без `yield` невозможно остановить
 - Init встроен в ядро (нет ring 3, ELF и системных вызовов)

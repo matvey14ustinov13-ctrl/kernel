@@ -51,6 +51,13 @@ if (-not $ALLOC -or -not $BUILTINS) { throw "cannot find liballoc/compiler_built
 & $LDD --entry=_start -T "$PWD\linker.ld" --gc-sections --oformat=binary -o "$BUILD\kernel.bin" "$BUILD\entry.o" "$BUILD\kernel.obj" "$BUILD\kmain.obj" $CORE $ALLOC $BUILTINS
 if ($LASTEXITCODE -ne 0) { throw "ld.lld failed" }
 
+Write-Host "==> Building UEFI loader (BOOTX64.EFI)" -ForegroundColor Cyan
+$LLDLINK = "C:\Program Files\LLVM\bin\lld-link.exe"
+& $CLANG --target=x86_64-pc-windows-msvc -ffreestanding -fno-builtin -fno-stack-protector -fno-exceptions -fno-unwind-tables -fno-asynchronous-unwind-tables -mno-red-zone -c "uefi\loader.c" -o "$BUILD\loader.obj"
+if ($LASTEXITCODE -ne 0) { throw "clang UEFI loader failed" }
+& $LLDLINK /nologo /subsystem:efi_application /entry:efi_main /machine:x64 /nodefaultlib /out:"$BUILD\BOOTX64.EFI" "$BUILD\loader.obj"
+if ($LASTEXITCODE -ne 0) { throw "lld-link UEFI loader failed" }
+
 Write-Host "==> Building os.img" -ForegroundColor Cyan
 $boot = [System.IO.File]::ReadAllBytes("$BUILD\boot.bin")
 $kernel = [System.IO.File]::ReadAllBytes("$BUILD\kernel.bin")
