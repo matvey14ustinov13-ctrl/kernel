@@ -6,19 +6,19 @@
 //!   - перезапускает упавшие сервисы по политике no / on-failure / always
 //!     с ограничением max_restarts;
 //!   - умеет запускать/останавливать/перезапускать сервисы из shell;
-//!   - показывает состояние сервисов (команды `services`, `service ...`).
+//!   - отдаёт таблицу сервисов и статистику строками (для shlang Host).
 //!
 //! Всё кооперативно: сервисные потоки обязаны периодически вызывать
 //! `sched::yield_now()`, тогда остановка и перезапуск работают.
 
 use core::ptr::addr_of_mut;
 
+use alloc::format;
+use alloc::string::String;
+
 use crate::sched;
-use crate::{ascii_eq_ignore_case, print, starts_with_ignore_case, suffix, trim};
+use crate::print;
 
-pub const MAX_SERVICES: usize = 6;
-
-// «Виртуальное время» сервисов измеряется в yield-итерациях.
 const HEARTBEAT_PERIOD: u64 = 2_000_000;
 const CRASH_YIELDS: u64 = 1_000_000;
 
@@ -28,19 +28,11 @@ const ATTR_RED: u8 = 0x0C;
 const ATTR_YELLOW: u8 = 0x0E;
 const ATTR_CYAN: u8 = 0x0B;
 
+pub const MAX_SERVICES: usize = 6;
+
 extern "C" {
     fn vga_set_color(attr: u8);
     fn dbg_char(c: u8);
-}
-
-/// Вывод строки в отладочный порт 0xE9 (не мешает shell на VGA).
-unsafe fn dbg_str(s: &str) {
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        dbg_char(*b.as_ptr().add(i));
-        i += 1;
-    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -122,68 +114,26 @@ unsafe fn svc(i: usize) -> *mut Service {
 
 // ---------- вспомогательный вывод ----------
 
-unsafe fn p_dec(mut v: u64) {
-    let mut buf = [0u8; 20];
-    let mut n = 0usize;
-    if v == 0 {
-        print("0");
-        return;
-    }
-    while v > 0 {
-        *buf.as_mut_ptr().add(n) = b'0' + (v % 10) as u8;
-        v /= 10;
-        n += 1;
-    }
-    let mut i = 0usize;
-    while i < n {
-        let ch = *buf.as_ptr().add(n - 1 - i);
-        crate::vga_puts_slice(core::slice::from_raw_parts(&ch as *const u8, 1));
-        i += 1;
-    }
-}
-
-fn digits10(mut v: u64) -> usize {
-    let mut d = 1usize;
-    while v >= 10 {
-        v /= 10;
-        d += 1;
-    }
-    d
-}
-
-unsafe fn p_pad(s: &str, width: usize) {
-    print(s);
-    let mut i = s.len();
-    while i < width {
-        print(" ");
-        i += 1;
-    }
-}
-
-unsafe fn log_prefix() {
+unsafe fn log_line(color: u8, text: &str) {
     vga_set_color(ATTR_CYAN);
     print("[init] ");
-}
-
-unsafe fn log_plain(s: &str) {
-    log_prefix();
-    vga_set_color(ATTR_WHITE);
-    print(s);
+    vga_set_color(color);
+    print(text);
     print("\n");
+    vga_set_color(ATTR_WHITE);
 }
 
-unsafe fn print_signed(v: i64) {
-    if v < 0 {
-        print("-");
-        p_dec((-(v + 1)) as u64 + 1);
-    } else {
-        p_dec(v as u64);
+unsafe fn dbg_str(s: &str) {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        dbg_char(*b.as_ptr().add(i));
+        i += 1;
     }
 }
 
 // ---------- демонстрационные сервисы ----------
 
-/// counter: бесконечно увеличивает глобальный счётчик (виден в `stats`).
 fn svc_counter() -> i64 {
     loop {
         unsafe {
@@ -193,8 +143,7 @@ fn svc_counter() -> i64 {
     }
 }
 
-/// heartbeat: «always»-сервис, периодически пишет отметку о жизни
-/// в отладочный порт 0xE9 (debug.log / QEMU -debugcon), не засоряя VGA.
+/// heartbeat: «always»-сервис, пишет отметку в порт 0xE9 (debug.log).
 fn svc_heartbeat() -> i64 {
     let mut n: u64 = 0;
     loop {
@@ -209,23 +158,21 @@ fn svc_heartbeat() -> i64 {
     }
 }
 
-/// crasher: имитирует падение (возвращает код ошибки 1), init перезапускает
+/// crasher: имитирует падение (возвращает код 1), init перезапускает
 /// его до исчерпания max_restarts, после чего сервис переходит в failed.
 fn svc_crasher() -> i64 {
     unsafe {
-        log_prefix();
-        vga_set_color(ATTR_YELLOW);
-        print("crasher: started, will fail after ");
-        p_dec(CRASH_YIELDS);
-        print(" yields\n");
-        vga_set_color(ATTR_WHITE);
+        log_line(
+            ATTR_YELLOW,
+            &format!("crasher: started, will fail after {} yields", CRASH_YIELDS),
+        );
     }
     let mut n: u64 = 0;
     while n < CRASH_YIELDS {
         sched::yield_now();
         n += 1;
     }
-    1 // ненулевой код возврата = ошибка
+    1
 }
 
 // ---------- менеджер сервисов ----------
@@ -263,7 +210,6 @@ fn register(
     }
 }
 
-/// Точка входа сервисного потока: arg = индекс сервиса.
 fn service_thread_entry(idx: u64) -> i64 {
     unsafe {
         let s = svc(idx as usize);
@@ -274,52 +220,37 @@ fn service_thread_entry(idx: u64) -> i64 {
     }
 }
 
-unsafe fn start_index(idx: usize, announce: bool) -> bool {
+/// Запустить сервис idx. Ok(msg) — сообщение без "[init] " и без '\n'.
+unsafe fn start_index(idx: usize) -> Result<String, String> {
     let s = svc(idx);
     if !(*s).used {
-        return false;
+        return Err(String::from("svc: unknown service"));
     }
     if (*s).state == ServiceState::Active {
-        if announce {
-            print("service: already active\n");
-        }
-        return false;
+        return Err(format!("svc: '{}' is already active", (*s).name));
     }
     match sched::spawn(service_thread_entry, idx as u64) {
         Some(tid) => {
             (*s).thread = tid as i32;
             (*s).state = ServiceState::Active;
-            if announce {
-                log_prefix();
-                vga_set_color(ATTR_GREEN);
-                print("started '");
-                print((*s).name);
-                print("' (thread ");
-                p_dec(tid as u64);
-                print(")\n");
-                vga_set_color(ATTR_WHITE);
-            }
-            true
+            Ok(format!("started '{}' (thread {})", (*s).name, tid))
         }
         None => {
             (*s).state = ServiceState::Failed;
-            log_prefix();
-            vga_set_color(ATTR_RED);
-            print("failed to spawn '");
-            print((*s).name);
-            print("': no free thread slots\n");
-            vga_set_color(ATTR_WHITE);
-            false
+            Err(format!(
+                "svc: failed to spawn '{}': no free thread slots",
+                (*s).name
+            ))
         }
     }
 }
 
-fn find_by_name(name: &[u8]) -> Option<usize> {
+fn find_by_name(name: &str) -> Option<usize> {
     unsafe {
         let mut i = 0;
         while i < MAX_SERVICES {
             let s = svc(i);
-            if (*s).used && ascii_eq_ignore_case(name, (*s).name.as_bytes()) {
+            if (*s).used && (*s).name.eq_ignore_ascii_case(name) {
                 return Some(i);
             }
             i += 1;
@@ -349,24 +280,15 @@ pub fn on_thread_exit(tid: i32, code: i64, stopped: bool) {
         (*s).exit_code = code;
 
         if stopped {
+            // Сообщение о ручной остановке возвращает service_ctl().
             (*s).state = ServiceState::Stopped;
-            log_prefix();
-            vga_set_color(ATTR_YELLOW);
-            print("stopped '");
-            print((*s).name);
-            print("'\n");
-            vga_set_color(ATTR_WHITE);
             return;
         }
 
-        log_prefix();
-        vga_set_color(if code == 0 { ATTR_WHITE } else { ATTR_RED });
-        print("service '");
-        print((*s).name);
-        print("' exited with code ");
-        print_signed(code);
-        print("\n");
-        vga_set_color(ATTR_WHITE);
+        log_line(
+            if code == 0 { ATTR_WHITE } else { ATTR_RED },
+            &format!("service '{}' exited with code {}", (*s).name, code),
+        );
 
         let want_restart = match (*s).policy {
             RestartPolicy::No => false,
@@ -377,29 +299,27 @@ pub fn on_thread_exit(tid: i32, code: i64, stopped: bool) {
         if want_restart {
             if (*s).restarts < (*s).max_restarts {
                 (*s).restarts += 1;
-                log_prefix();
-                vga_set_color(ATTR_YELLOW);
-                print("restarting '");
-                print((*s).name);
-                print("' (attempt ");
-                p_dec((*s).restarts as u64);
-                print("/");
-                p_dec((*s).max_restarts as u64);
-                print(")\n");
-                vga_set_color(ATTR_WHITE);
-                // Разблокируем start_index (state ещё Active после запуска).
+                log_line(
+                    ATTR_YELLOW,
+                    &format!(
+                        "restarting '{}' (attempt {}/{})",
+                        (*s).name, (*s).restarts, (*s).max_restarts
+                    ),
+                );
                 (*s).state = ServiceState::Inactive;
-                if !start_index(idx, false) {
-                    (*s).state = ServiceState::Failed;
+                match start_index(idx) {
+                    Ok(msg) => log_line(ATTR_GREEN, &msg),
+                    Err(e) => {
+                        (*s).state = ServiceState::Failed;
+                        log_line(ATTR_RED, &e);
+                    }
                 }
             } else {
                 (*s).state = ServiceState::Failed;
-                log_prefix();
-                vga_set_color(ATTR_RED);
-                print("service '");
-                print((*s).name);
-                print("' failed: restart limit reached\n");
-                vga_set_color(ATTR_WHITE);
+                log_line(
+                    ATTR_RED,
+                    &format!("service '{}' failed: restart limit reached", (*s).name),
+                );
             }
         } else {
             (*s).state = if code == 0 {
@@ -414,7 +334,7 @@ pub fn on_thread_exit(tid: i32, code: i64, stopped: bool) {
 /// Запуск init: регистрация сервисов и автозапуск enabled.
 pub fn init_boot() {
     unsafe {
-        log_plain("service manager started");
+        log_line(ATTR_WHITE, "service manager started");
         register(
             "heartbeat",
             "periodic liveness message",
@@ -444,70 +364,71 @@ pub fn init_boot() {
         while i < MAX_SERVICES {
             let s = svc(i);
             if (*s).used && (*s).enabled {
-                start_index(i, true);
+                match start_index(i) {
+                    Ok(msg) => log_line(ATTR_GREEN, &msg),
+                    Err(e) => log_line(ATTR_RED, &e),
+                }
             }
             i += 1;
         }
     }
 }
 
-// ---------- команды shell ----------
+// ---------- API для shlang Host ----------
 
-pub unsafe fn cmd_services() {
-    vga_set_color(ATTR_GREEN);
-    print("NAME        STATE     RESTARTS  POLICY      DESCRIPTION\n");
-    vga_set_color(ATTR_WHITE);
-    let mut i = 0;
-    while i < MAX_SERVICES {
-        let s = svc(i);
-        if (*s).used {
-            p_pad((*s).name, 12);
-            p_pad((*s).state.name(), 10);
-
-            let r = (*s).restarts as u64;
-            let m = (*s).max_restarts as u64;
-            p_dec(r);
-            print("/");
-            p_dec(m);
-            let mut w = digits10(r) + 1 + digits10(m);
-            while w < 10 {
-                print(" ");
-                w += 1;
+pub fn services_table() -> String {
+    unsafe {
+        let mut out = String::new();
+        out.push_str("NAME        STATE     RESTARTS  POLICY      DESCRIPTION\n");
+        let mut i = 0;
+        while i < MAX_SERVICES {
+            let s = svc(i);
+            if (*s).used {
+                out.push_str(&format!(
+                    "{:<12}{:<10}{:<10}{:<12}{}\n",
+                    (*s).name,
+                    (*s).state.name(),
+                    format!("{}/{}", (*s).restarts, (*s).max_restarts),
+                    (*s).policy.name(),
+                    (*s).desc
+                ));
             }
-
-            p_pad((*s).policy.name(), 12);
-            print((*s).desc);
-            print("\n");
+            i += 1;
         }
-        i += 1;
+        out
     }
 }
 
-unsafe fn stop_index(idx: usize) -> bool {
-    let s = svc(idx);
-    if (*s).state != ServiceState::Active {
-        return false;
+pub fn stats_string() -> String {
+    unsafe {
+        let mut states = String::new();
+        let mut i = 0;
+        while i < MAX_SERVICES {
+            let s = svc(i);
+            if (*s).used {
+                states.push_str((*s).name);
+                states.push('=');
+                states.push_str((*s).state.name());
+                states.push(' ');
+            }
+            i += 1;
+        }
+        let counter = COUNTER;
+        format!(
+            "scheduler switches: {}\ncounter value:      {}\nservice threads:    {}\nservice states:     {}\n",
+            sched::switch_count(),
+            counter,
+            sched::thread_count(),
+            states
+        )
     }
-    let tid = (*s).thread;
-    if tid < 0 {
-        return false;
-    }
-    if sched::stop(tid as usize) {
-        log_prefix();
-        vga_set_color(ATTR_YELLOW);
-        print("stopping '");
-        print((*s).name);
-        print("'...\n");
-        vga_set_color(ATTR_WHITE);
-        true
-    } else {
-        false
-    }
+}
+
+pub fn counter_value() -> u64 {
+    unsafe { COUNTER }
 }
 
 unsafe fn wait_inactive(s: *mut Service) {
-    // Даём потоку дойти до yield; планировщик переиспользует зомби
-    // и вызовет on_thread_exit(), который сменит состояние сервиса.
     let mut guard = 0u64;
     while (*s).state == ServiceState::Active && guard < 1_000_000 {
         sched::yield_now();
@@ -515,124 +436,58 @@ unsafe fn wait_inactive(s: *mut Service) {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum Action {
-    Start,
-    Stop,
-    Restart,
-}
-
-/// `service [list]` | `service start NAME` | `service stop NAME` | `service restart NAME`
-pub unsafe fn cmd_service(args: &[u8]) {
-    let a = trim(args);
-    if a.is_empty() || ascii_eq_ignore_case(a, b"list") {
-        cmd_services();
-        return;
-    }
-
-    let action: Action;
-    let rest: &[u8];
-
-    if starts_with_ignore_case(a, b"start ") || ascii_eq_ignore_case(a, b"start") {
-        action = Action::Start;
-        rest = if a.len() > 5 { trim(suffix(a, 5)) } else { b"" };
-    } else if starts_with_ignore_case(a, b"stop ") || ascii_eq_ignore_case(a, b"stop") {
-        action = Action::Stop;
-        rest = if a.len() > 4 { trim(suffix(a, 4)) } else { b"" };
-    } else if starts_with_ignore_case(a, b"restart ") || ascii_eq_ignore_case(a, b"restart") {
-        action = Action::Restart;
-        rest = if a.len() > 7 { trim(suffix(a, 7)) } else { b"" };
-    } else {
-        vga_set_color(ATTR_RED);
-        print("usage: service [list | start NAME | stop NAME | restart NAME]\n");
-        vga_set_color(ATTR_WHITE);
-        return;
-    }
-
-    if rest.is_empty() {
-        vga_set_color(ATTR_RED);
-        print("service: missing service name\n");
-        vga_set_color(ATTR_WHITE);
-        return;
-    }
-
-    match find_by_name(rest) {
-        None => {
-            vga_set_color(ATTR_RED);
-            print("service: unknown service: ");
-            crate::vga_puts_slice(rest);
-            print("\n");
-            vga_set_color(ATTR_WHITE);
-        }
-        Some(idx) => {
-            let s = svc(idx);
-            match action {
-                Action::Start => {
-                    if (*s).state == ServiceState::Active {
-                        vga_set_color(ATTR_YELLOW);
-                        print("service: '");
-                        print((*s).name);
-                        print("' is already active\n");
-                        vga_set_color(ATTR_WHITE);
-                    } else {
-                        // ручной запуск не должен тратить лимит авто-перезапусков
-                        if (*s).state == ServiceState::Failed && (*s).restarts >= (*s).max_restarts {
-                            (*s).restarts = 0;
-                        }
-                        start_index(idx, true);
-                    }
+/// Управление сервисом из shlang: action = start | stop | restart.
+/// Возвращает текст для вывода (Ok) или сообщение об ошибке (Err).
+pub fn service_ctl(action: &str, name: &str) -> Result<String, String> {
+    unsafe {
+        let idx = match find_by_name(name) {
+            Some(i) => i,
+            None => return Err(format!("svc: unknown service: {}", name)),
+        };
+        let s = svc(idx);
+        match action {
+            "start" => {
+                if (*s).state == ServiceState::Failed
+                    && (*s).restarts >= (*s).max_restarts
+                {
+                    (*s).restarts = 0;
                 }
-                Action::Stop => {
-                    if (*s).state != ServiceState::Active {
-                        vga_set_color(ATTR_YELLOW);
-                        print("service: '");
-                        print((*s).name);
-                        print("' is not active\n");
-                        vga_set_color(ATTR_WHITE);
-                    } else if stop_index(idx) {
-                        wait_inactive(s);
-                    }
-                }
-                Action::Restart => {
-                    if (*s).state == ServiceState::Active {
-                        if stop_index(idx) {
-                            wait_inactive(s);
-                        }
-                    }
-                    if (*s).state != ServiceState::Active {
-                        if (*s).state == ServiceState::Failed && (*s).restarts >= (*s).max_restarts {
-                            (*s).restarts = 0;
-                        }
-                        start_index(idx, true);
-                    }
-                }
+                let msg = start_index(idx)?;
+                Ok(format!("[init] {}\n", msg))
             }
+            "stop" => {
+                if (*s).state != ServiceState::Active {
+                    return Err(format!("svc: '{}' is not active", (*s).name));
+                }
+                let tid = (*s).thread;
+                if tid < 0 || !sched::stop(tid as usize) {
+                    return Err(format!("svc: cannot stop '{}'", (*s).name));
+                }
+                let mut out = format!("[init] stopping '{}'...\n", (*s).name);
+                wait_inactive(s);
+                out.push_str(&format!("[init] stopped '{}'\n", (*s).name));
+                Ok(out)
+            }
+            "restart" => {
+                let mut out = String::new();
+                if (*s).state == ServiceState::Active {
+                    let tid = (*s).thread;
+                    if tid >= 0 && sched::stop(tid as usize) {
+                        out.push_str(&format!("[init] stopping '{}'...\n", (*s).name));
+                        wait_inactive(s);
+                        out.push_str(&format!("[init] stopped '{}'\n", (*s).name));
+                    }
+                }
+                if (*s).state == ServiceState::Failed
+                    && (*s).restarts >= (*s).max_restarts
+                {
+                    (*s).restarts = 0;
+                }
+                let msg = start_index(idx)?;
+                out.push_str(&format!("[init] {}\n", msg));
+                Ok(out)
+            }
+            other => Err(format!("svc: unknown action: {}", other)),
         }
     }
-}
-
-pub unsafe fn cmd_stats() {
-    print("scheduler switches: ");
-    p_dec(sched::switch_count());
-    print("\n");
-    print("counter value:      ");
-    p_dec(COUNTER);
-    print("\n");
-    print("service threads:    ");
-    p_dec(sched::thread_count() as u64);
-    print("\n");
-
-    print("service states:     ");
-    let mut i = 0;
-    while i < MAX_SERVICES {
-        let s = svc(i);
-        if (*s).used {
-            print((*s).name);
-            print("=");
-            print((*s).state.name());
-            print(" ");
-        }
-        i += 1;
-    }
-    print("\n");
 }

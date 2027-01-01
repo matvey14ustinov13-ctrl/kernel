@@ -2,7 +2,7 @@
 ;  boot.asm — загрузочный сектор (512 байт)
 ;  real mode -> load kernel (LBA) -> protected mode -> long mode
 ;
-;  Ядро грузится в низкую память 0x10000 (реальный режим не может
+;  Ядро грузится в низкую память 0x40000 (реальный режим не может
 ;  писать в 0x100000 напрямую), затем в 64-битном режиме копируется
 ;  по адресу 0x100000, откуда и запускается.
 ; ===================================================================
@@ -10,10 +10,11 @@
 [BITS 16]
 [ORG 0x7C00]
 
-KERNEL_SECTORS   equ 64          ; секторов ядра (32 КБ, с большим запасом)
+KERNEL_SECTORS   equ 256         ; секторов ядра (128 КБ, с запасом)
+KERNEL_CHUNK     equ 64          ; секторов за один вызов int 13h (32 КБ)
 KERNEL_LBA_START equ 2           ; ядро начинается с LBA-сектора 2
-KERNEL_LOAD_SEG  equ 0x1000      ; сегмент записи ядра
-KERNEL_LOAD_OFF  equ 0x0000      ; => физ. адрес 0x10000
+KERNEL_LOAD_SEG  equ 0x4000      ; сегмент записи ядра
+KERNEL_LOAD_OFF  equ 0x0000      ; => физ. адрес 0x40000
 
 ; Scratch-области (страницы таблиц):
 ;   0x20000 — PML4
@@ -42,15 +43,32 @@ start:
     mov word [dap_segment], KERNEL_LOAD_SEG
     mov dword [dap_lba_low], KERNEL_LBA_START
     mov dword [dap_lba_high], 0
-    mov word [dap_count], KERNEL_SECTORS
 
     DBG 'L'
+    mov cx, KERNEL_SECTORS
 .read:
+    mov word [dap_count], KERNEL_CHUNK
+    cmp cx, KERNEL_CHUNK
+    jae .count_ok
+    mov [dap_count], cx
+.count_ok:
     mov ah, 0x42
     mov dl, 0x80                 ; первый жёсткий диск
     mov si, dap
     int 0x13
     jc .read_err                 ; ошибка => показать код и замереть
+
+    ; сдвинуть буфер, LBA и счётчик оставшихся секторов
+    mov ax, [dap_count]
+    mov bx, ax
+    shl bx, 5                    ; секторов * 32 параграфа (512 байт)
+    add [dap_segment], bx
+    add word [dap_lba_low], ax
+    adc word [dap_lba_low + 2], 0
+    adc word [dap_lba_high], 0
+    adc word [dap_lba_high + 2], 0
+    sub cx, ax
+    jnz .read
     DBG 'D'
 
     ; ---------- protected mode ----------
@@ -140,10 +158,10 @@ long_mode:
     mov es, ax
     mov ss, ax
 
-    ; ---------- копирование ядра 0x10000 -> 0x100000 ----------
-    mov rsi, 0x10000             ; откуда
+    ; ---------- копирование ядра 0x40000 -> 0x100000 ----------
+    mov rsi, 0x40000             ; откуда
     mov rdi, 0x100000            ; куда
-    mov rcx, KERNEL_SECTORS * 512 ; 64 * 512 = 32768 байт
+    mov rcx, KERNEL_SECTORS * 512 ; 256 * 512 = 131072 байт
     cld                          ; убедиться, что DF=0 (forward copy)
     rep movsb
 

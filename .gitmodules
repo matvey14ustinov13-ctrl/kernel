@@ -1,0 +1,3 @@
+[submodule "shlang"]
+	path = shlang
+	url = https://github.com/matvey14ustinov13-ctrl/shlang.git

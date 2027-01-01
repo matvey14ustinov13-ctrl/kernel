@@ -1,19 +1,38 @@
 //! Простое ядро на Rust (no_std, amd64).
 //! Вызывается из entry.asm (64-битный режим, long mode).
-//! Содержит простой интерактивный shell, читающий PS/2 клавиатуру
-//! через тонкий C-слой (kernel.c).
-//!
-//! Внимание: в ядре нет обработчиков паник для bounds-check, поэтому
-//! работа со срезами везде идёт через указатели с явной проверкой длин.
+//! Интерактивный shell реализован на языке shlang (отдельный проект,
+//! подключён как git-сабмодуль `shlang/`): файлы, переменные, условия,
+//! цепочки/конвейеры, root, сервисы встроенного init.
 
 #![no_std]
 #![no_main]
 #![allow(unused_unsafe)]
 
+extern crate alloc;
+
 use core::panic::PanicInfo;
 
+// При сборке через `rustc --emit obj` без std/panic_unwind rustc не
+// генерирует два служебных символа, которые ожидает liballoc. Определяем
+// их сами: shim стабильности аллокатора — пустая функция, обработчик
+// ошибки выделения памяти — аварийная остановка.
+#[export_name = "_RNvCs3G7pDRQHpOl_7___rustc35___rust_no_alloc_shim_is_unstable_v2"]
+pub extern "C" fn rust_no_alloc_shim_is_unstable_v2() {}
+
+#[export_name = "_RNvCs3G7pDRQHpOl_7___rustc26___rust_alloc_error_handler"]
+pub extern "C" fn rust_alloc_error_handler(_size: usize, _align: usize) -> ! {
+    loop {
+        unsafe { core::arch::asm!("cli", "hlt") }
+    }
+}
+
+mod heap;
 mod init;
 mod sched;
+
+#[allow(dead_code, unused_imports)]
+#[path = "../shlang/src/lib.rs"]
+mod shlang;
 
 // ---------- extern "C" функции из kernel.c ----------
 extern "C" {
@@ -33,7 +52,10 @@ const ATTR_WHITE: u8 = 0x0F;
 const ATTR_RED: u8 = 0x0C;
 
 // максимальная длина строки ввода
-const LINE_MAX: usize = 128;
+const LINE_MAX: usize = 256;
+
+// «виртуальных yield-итераций» на секунду (для delay в shlang)
+const YIELDS_PER_SEC: u64 = 3_000_000;
 
 // ---------- panic handler ----------
 #[panic_handler]
@@ -47,212 +69,97 @@ fn panic(_info: &PanicInfo) -> ! {
     }
 }
 
-// ---------- печать строки (rust-строка, длина передаётся явно) ----------
-pub(crate) unsafe fn print(s: &str) {
-    unsafe {
-        vga_puts_slice(s.as_bytes());
-    }
-}
+// ---------- вывод ----------
 
-/// Печать байтового среза (без паник и bounds-check).
 pub(crate) unsafe fn vga_puts_slice(s: &[u8]) {
-    unsafe {
-        vga_puts_len(s.as_ptr(), s.len());
-    }
+    vga_puts_len(s.as_ptr(), s.len());
 }
 
-// ---------- безопасная работа с байтовыми срезами без паник ----------
-
-#[inline(always)]
-pub(crate) fn byte_at(s: &[u8], i: usize) -> u8 {
-    unsafe { *s.as_ptr().add(i) }
+pub(crate) unsafe fn print(s: &str) {
+    vga_puts_slice(s.as_bytes());
 }
 
-#[inline(always)]
-pub(crate) fn subslice(s: &[u8], start: usize, end: usize) -> &[u8] {
-    unsafe {
-        if start >= end || end > s.len() {
-            return &[];
-        }
-        core::slice::from_raw_parts(s.as_ptr().add(start), end - start)
-    }
-}
-
-#[inline(always)]
-pub(crate) fn suffix(s: &[u8], start: usize) -> &[u8] {
-    unsafe {
-        if start >= s.len() {
-            return &[];
-        }
-        core::slice::from_raw_parts(s.as_ptr().add(start), s.len() - start)
-    }
-}
-
-pub(crate) fn ascii_eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        let mut ca = byte_at(a, i);
-        let mut cb = byte_at(b, i);
-        if ca >= b'A' && ca <= b'Z' {
-            ca += 32;
-        }
-        if cb >= b'A' && cb <= b'Z' {
-            cb += 32;
-        }
-        if ca != cb {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-pub(crate) fn starts_with_ignore_case(s: &[u8], prefix: &[u8]) -> bool {
-    if s.len() < prefix.len() {
-        return false;
-    }
-    ascii_eq_ignore_case(subslice(s, 0, prefix.len()), prefix)
-}
-
-pub(crate) fn trim(s: &[u8]) -> &[u8] {
-    let mut start = 0usize;
-    while start < s.len() && (byte_at(s, start) == b' ' || byte_at(s, start) == b'\t') {
-        start += 1;
-    }
-    let mut end = s.len();
-    while end > start
-        && (byte_at(s, end - 1) == b' ' || byte_at(s, end - 1) == b'\t')
-    {
-        end -= 1;
-    }
-    subslice(s, start, end)
-}
-
-fn parse_u64(s: &[u8]) -> Option<u64> {
-    let s = trim(s);
-    if s.is_empty() {
-        return None;
-    }
-    let mut i = 0usize;
-    let mut base: u64 = 10;
-    if s.len() > 2 && byte_at(s, 0) == b'0' && (byte_at(s, 1) == b'x' || byte_at(s, 1) == b'X') {
-        base = 16;
-        i = 2;
-    }
-    if i >= s.len() {
-        return None;
-    }
-    let mut value: u64 = 0;
-    while i < s.len() {
-        let c = byte_at(s, i);
-        let digit: u64 = if c >= b'0' && c <= b'9' {
-            (c - b'0') as u64
-        } else if base == 16 && c >= b'a' && c <= b'f' {
-            (c - b'a' + 10) as u64
-        } else if base == 16 && c >= b'A' && c <= b'F' {
-            (c - b'A' + 10) as u64
+/// Вывод UTF-8 строки на VGA (кириллица транслитерируется в CP866).
+fn vga_write_utf8(s: &str) {
+    for ch in s.chars() {
+        let code = ch as u32;
+        let byte = if code < 0x80 {
+            code as u8
         } else {
-            return None;
+            match ch {
+                'А'..='Я' => 0x80 + (code - 0x410) as u8,
+                'а'..='п' => 0xA0 + (code - 0x430) as u8,
+                'р'..='я' => 0xE0 + (code - 0x440) as u8,
+                'Ё' => 0xF0,
+                'ё' => 0xF1,
+                _ => b'?',
+            }
         };
-        if digit >= base {
-            return None;
+        unsafe {
+            vga_put_char(byte);
         }
-        value = value.wrapping_mul(base).wrapping_add(digit);
-        i += 1;
     }
-    Some(value)
 }
 
-// ---------- выполнение команды shell ----------
-unsafe fn execute_command(line: &[u8]) {
-    let cmd = trim(line);
-    if cmd.is_empty() {
-        return;
+// ---------- хост для shlang ----------
+
+struct KernelHost;
+
+impl shlang::Host for KernelHost {
+    fn write(&mut self, text: &str) {
+        vga_write_utf8(text);
     }
 
-    if ascii_eq_ignore_case(cmd, b"help") {
-        unsafe {
-            vga_set_color(ATTR_WHITE);
-            print("Available commands:\n");
-            print("  help      - this help\n");
-            print("  clear     - clear screen\n");
-            print("  version   - kernel version\n");
-            print("  echo TEXT - print TEXT\n");
-            print("  hex NUM   - print NUM in hex (0x.. or decimal)\n");
-            print("  services  - list init services\n");
-            print("  service   - service [list|start|stop|restart] NAME\n");
-            print("  stats     - scheduler/services statistics\n");
-            print("  reboot    - reboot machine\n");
-        }
-    } else if ascii_eq_ignore_case(cmd, b"clear") {
+    fn service_list(&mut self) -> alloc::string::String {
+        init::services_table()
+    }
+
+    fn service_ctl(
+        &mut self,
+        action: &str,
+        name: &str,
+    ) -> Result<alloc::string::String, alloc::string::String> {
+        init::service_ctl(action, name)
+    }
+
+    fn sysinfo(&mut self) -> alloc::string::String {
+        let mut s = alloc::string::String::new();
+        s.push_str("mateyka-kernel v0.4 (x86_64, Rust + C + asm + shlang)\n");
+        s.push_str(&alloc::format!(
+            "heap used / total:  {} / {} bytes\n",
+            heap::used(),
+            heap::total()
+        ));
+        s.push_str(&init::stats_string());
+        s
+    }
+
+    fn clear(&mut self) {
         unsafe {
             vga_init();
             vga_set_color(ATTR_WHITE);
         }
-    } else if ascii_eq_ignore_case(cmd, b"version") {
-        unsafe {
-            vga_set_color(ATTR_GREEN);
-            print("kernel v0.3 (Rust + C + asm, no_std, amd64)\n");
-            vga_set_color(ATTR_WHITE);
+    }
+
+    fn reboot(&mut self) -> bool {
+        unsafe { machine_reboot() }
+    }
+
+    fn delay(&mut self, secs: u64) {
+        // Кооперативная пауза: главный поток в yield, сервисы продолжают жить.
+        let mut s = 0u64;
+        while s < secs {
+            let mut n = 0u64;
+            while n < YIELDS_PER_SEC {
+                sched::yield_now();
+                n += 1;
+            }
+            s += 1;
         }
-    } else if ascii_eq_ignore_case(cmd, b"echo") {
-        unsafe {
-            print("\n");
-        }
-    } else if starts_with_ignore_case(cmd, b"echo ") {
-        let arg = suffix(cmd, 5);
-        unsafe {
-            vga_puts_len(arg.as_ptr(), arg.len());
-            print("\n");
-        }
-    } else if starts_with_ignore_case(cmd, b"hex ") {
-        let arg = suffix(cmd, 4);
-        match parse_u64(arg) {
-            Some(value) => unsafe {
-                print("0x");
-                vga_put_hex(value);
-                print("\n");
-            },
-            None => unsafe {
-                vga_set_color(ATTR_RED);
-                print("hex: invalid number\n");
-                vga_set_color(ATTR_WHITE);
-            },
-        }
-    } else if ascii_eq_ignore_case(cmd, b"services") {
-        unsafe {
-            init::cmd_services();
-        }
-    } else if ascii_eq_ignore_case(cmd, b"service") {
-        unsafe {
-            init::cmd_service(b"");
-        }
-    } else if starts_with_ignore_case(cmd, b"service ") {
-        let arg = suffix(cmd, 8);
-        unsafe {
-            init::cmd_service(arg);
-        }
-    } else if ascii_eq_ignore_case(cmd, b"stats") {
-        unsafe {
-            init::cmd_stats();
-        }
-    } else if ascii_eq_ignore_case(cmd, b"reboot") {
-        unsafe {
-            vga_set_color(ATTR_RED);
-            print("Rebooting...\n");
-            machine_reboot();
-        }
-    } else {
-        unsafe {
-            vga_set_color(ATTR_RED);
-            print("Unknown command: ");
-            vga_puts_len(cmd.as_ptr(), cmd.len());
-            print("\n");
-            vga_set_color(ATTR_WHITE);
-        }
+    }
+
+    fn version(&mut self) -> &'static str {
+        "mateyka-kernel v0.4 (shlang 0.1)"
     }
 }
 
@@ -289,12 +196,25 @@ pub extern "C" fn kmain() -> ! {
         sched::init();
         init::init_boot();
 
+        // Shell на языке shlang.
+        let mut shell = shlang::Interpreter::new(KernelHost);
+        shell
+            .fs_mut()
+            .seed_file("/sys/version", "mateyka-kernel v0.4 (shlang 0.1)\n");
+        shell.fs_mut().seed_file(
+            "/home/user/hello.cmd",
+            "let name = \"World!\"\nprint \"Hello, (\"name\")\"\nmkdir logs\nwrite logs/note.txt \"Hello from script\"\ncat logs/note.txt\n",
+        );
+
+        dbg_char(b'6');
         vga_set_color(ATTR_WHITE);
-        print("\nType 'help' for available commands.\n\n");
+        print("\nshlang shell ready. Type 'help' or 'run hello.cmd'.\n\n");
+        let _ = init::counter_value();
 
         loop {
             vga_set_color(ATTR_GREEN);
-            print("> ");
+            print(shell.cwd());
+            print(if shell.is_root() { "# " } else { "> " });
             vga_set_color(ATTR_WHITE);
 
             let mut len = 0usize;
@@ -317,7 +237,8 @@ pub extern "C" fn kmain() -> ! {
                 }
             }
             let line_slice = core::slice::from_raw_parts(line.as_ptr(), len);
-            execute_command(line_slice);
+            let cmd = core::str::from_utf8_unchecked(line_slice);
+            shell.eval(cmd);
         }
     }
 }

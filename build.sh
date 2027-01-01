@@ -30,10 +30,20 @@ echo "==> Compiling kernel.c (clang)"
 $CLANG --target=x86_64-unknown-none-elf -ffreestanding -c "$SRC/kernel.c" -o "$BUILD/kernel.obj"
 
 echo "==> Compiling kmain.rs (rustc)"
-$RUSTC --edition 2021 --target x86_64-unknown-none -C relocation-model=static -C opt-level=1 -C panic=abort --emit obj "$SRC/kmain.rs" -o "$BUILD/kmain.obj"
+$RUSTC --edition 2021 --target x86_64-unknown-none -C relocation-model=static -C opt-level=z -C panic=abort --emit obj "$SRC/kmain.rs" -o "$BUILD/kmain.obj"
 
 echo "==> Linking kernel (ld.lld)"
-$LDD --entry=_start -T "$SCRIPT_DIR/linker.ld" --oformat=binary -o "$BUILD/kernel.bin" "$BUILD/entry.o" "$BUILD/kernel.obj" "$BUILD/kmain.obj"
+# kmain.rs uses alloc (shlang + heap), so link core/alloc/compiler_builtins rlibs
+SYSROOT=$($RUSTC --print sysroot)
+RLIB="$SYSROOT/lib/rustlib/x86_64-unknown-none/lib"
+CORE=$(ls "$RLIB"/libcore-*.rlib 2>/dev/null | head -n 1)
+ALLOC=$(ls "$RLIB"/liballoc-*.rlib 2>/dev/null | head -n 1)
+BUILTINS=$(ls "$RLIB"/libcompiler_builtins-*.rlib 2>/dev/null | head -n 1)
+if [ -z "$CORE" ] || [ -z "$ALLOC" ] || [ -z "$BUILTINS" ]; then
+    echo "Error: cannot find Rust rlibs in $RLIB (install target x86_64-unknown-none)"
+    exit 1
+fi
+$LDD --entry=_start -T "$SCRIPT_DIR/linker.ld" --gc-sections --oformat=binary -o "$BUILD/kernel.bin" "$BUILD/entry.o" "$BUILD/kernel.obj" "$BUILD/kmain.obj" $CORE $ALLOC $BUILTINS
 
 echo "==> Building os.img"
 BOOT_SIZE=$(wc -c < "$BUILD/boot.bin")
@@ -44,9 +54,9 @@ if [ "$BOOT_SIZE" -ne 512 ]; then
     exit 1
 fi
 
-# boot.asm loads KERNEL_SECTORS=64 sectors (32768 bytes) of the kernel
-if [ "$KERNEL_SIZE" -gt 32768 ]; then
-    echo "Error: kernel.bin is $KERNEL_SIZE bytes, max is 32768 (64 sectors)"
+# boot.asm loads KERNEL_SECTORS=256 sectors (131072 bytes) of the kernel
+if [ "$KERNEL_SIZE" -gt 131072 ]; then
+    echo "Error: kernel.bin is $KERNEL_SIZE bytes, max is 131072 (256 sectors)"
     exit 1
 fi
 
