@@ -124,7 +124,7 @@ impl shlang::Host for KernelHost {
 
     fn sysinfo(&mut self) -> alloc::string::String {
         let mut s = alloc::string::String::new();
-        s.push_str("mateyka-kernel v0.4 (x86_64, Rust + C + asm + shlang)\n");
+        s.push_str("mateyka-kernel v0.5 (x86_64, UEFI/BIOS, Rust + C + asm + shlang)\n");
         s.push_str(&alloc::format!(
             "heap used / total:  {} / {} bytes\n",
             heap::used(),
@@ -159,7 +159,7 @@ impl shlang::Host for KernelHost {
     }
 
     fn version(&mut self) -> &'static str {
-        "mateyka-kernel v0.4 (shlang 0.1)"
+        "mateyka-kernel v0.5 (UEFI/BIOS, shlang 0.1)"
     }
 }
 
@@ -200,7 +200,7 @@ pub extern "C" fn kmain() -> ! {
         let mut shell = shlang::Interpreter::new(KernelHost);
         shell
             .fs_mut()
-            .seed_file("/sys/version", "mateyka-kernel v0.4 (shlang 0.1)\n");
+            .seed_file("/sys/version", "mateyka-kernel v0.5 (UEFI/BIOS, shlang 0.1)\n");
         shell.fs_mut().seed_file(
             "/home/user/hello.cmd",
             "let name = \"World!\"\nprint \"Hello, (\"name\")\"\nmkdir logs\nwrite logs/note.txt \"Hello from script\"\ncat logs/note.txt\n",
