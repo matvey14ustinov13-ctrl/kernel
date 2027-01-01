@@ -1,6 +1,6 @@
 ; ===================================================================
 ;  boot.asm — загрузочный сектор (512 байт)
-;  real mode -> load kernel (LBA) -> protected mode -> long mode
+;  real mode -> load kernel (CHS) -> protected mode -> long mode
 ;
 ;  Ядро грузится в низкую память 0x40000 (реальный режим не может
 ;  писать в 0x100000 напрямую), затем в 64-битном режиме копируется
@@ -11,7 +11,6 @@
 [ORG 0x7C00]
 
 KERNEL_SECTORS   equ 256         ; секторов ядра (128 КБ, с запасом)
-KERNEL_CHUNK     equ 64          ; секторов за один вызов int 13h (32 КБ)
 KERNEL_LBA_START equ 2           ; ядро начинается с LBA-сектора 2
 KERNEL_LOAD_SEG  equ 0x4000      ; сегмент записи ядра
 KERNEL_LOAD_OFF  equ 0x0000      ; => физ. адрес 0x40000
@@ -31,44 +30,60 @@ KERNEL_LOAD_OFF  equ 0x0000      ; => физ. адрес 0x40000
 start:
     cli
     cld
+    mov bl, dl                   ; сохранить DL до DBG (DBG меняет DX)
     DBG 'B'
     xor ax, ax
     mov ds, ax
     mov es, ax
     mov ss, ax
     mov sp, 0x7C00
+    mov [boot_drive], bl         ; диск, с которого загрузились (HDD/USB/CD)
 
-    ; ---------- загрузка ядра (int 13h AH=42h, LBA) ----------
-    mov word [dap_offset], KERNEL_LOAD_OFF
-    mov word [dap_segment], KERNEL_LOAD_SEG
-    mov dword [dap_lba_low], KERNEL_LBA_START
-    mov dword [dap_lba_high], 0
-
+    ; ---------- загрузка ядра (int 13h AH=02h, CHS) ----------
+    ; CHS выбран вместо LBA AH=42h, чтобы образ работал и с обычного
+    ; диска/USB, и из El Torito-эмуляции CD (floppy/hard-disk emulation).
     DBG 'L'
-    mov cx, KERNEL_SECTORS
-.read:
-    mov word [dap_count], KERNEL_CHUNK
-    cmp cx, KERNEL_CHUNK
-    jae .count_ok
-    mov [dap_count], cx
-.count_ok:
-    mov ah, 0x42
-    mov dl, 0x80                 ; первый жёсткий диск
-    mov si, dap
+    mov dl, [boot_drive]
+    xor di, di
+    mov es, di
+    mov di, 0x7E00               ; буфер параметров для некоторых BIOS
+    mov ah, 0x08                 ; получить геометрию диска
+    int 0x13
+    jc .read_err
+    mov al, cl
+    and al, 0x3F                 ; секторов на дорожке
+    xor ah, ah
+    mov [spt], ax
+    mov al, dh
+    xor ah, ah
+    inc ax                       ; число головок = max head + 1
+    mov [heads], ax
+    mov word [cur_lba], KERNEL_LBA_START
+    mov word [sectors_left], KERNEL_SECTORS
+    mov word [buf_seg], KERNEL_LOAD_SEG
+
+.read_loop:
+    mov ax, [cur_lba]
+    xor dx, dx
+    div word [spt]               ; ax = lba / spt, dx = lba % spt
+    mov cl, dl
+    inc cl                       ; сектор (с 1)
+    xor dx, dx
+    div word [heads]             ; ax = цилиндр, dx = головка
+    mov ch, al
+    mov dh, dl
+    mov dl, [boot_drive]
+    mov bx, [buf_seg]
+    mov es, bx
+    xor bx, bx                   ; es:bx = буфер сектора
+    mov ax, 0x0201               ; AH=02h чтение, AL=1 сектор
     int 0x13
     jc .read_err                 ; ошибка => показать код и замереть
 
-    ; сдвинуть буфер, LBA и счётчик оставшихся секторов
-    mov ax, [dap_count]
-    mov bx, ax
-    shl bx, 5                    ; секторов * 32 параграфа (512 байт)
-    add [dap_segment], bx
-    add word [dap_lba_low], ax
-    adc word [dap_lba_low + 2], 0
-    adc word [dap_lba_high], 0
-    adc word [dap_lba_high + 2], 0
-    sub cx, ax
-    jnz .read
+    add word [buf_seg], 32       ; +512 байт = 32 параграфа
+    inc word [cur_lba]
+    dec word [sectors_left]
+    jnz .read_loop
     DBG 'D'
 
     ; ---------- protected mode ----------
@@ -218,16 +233,14 @@ DATA_SEL    equ gdt_data   - gdt_start
 CODE64_SEL  equ gdt_code64 - gdt_start
 
 ; ===================================================================
-;  DAP (Disk Address Packet)
+;  Переменные загрузчика
 ; ===================================================================
-dap:
-    db 0x10                      ; +0  size of packet (16 bytes)
-    db 0                         ; +1  reserved
-dap_count:    dw 0               ; +2  sectors (WORD по спецификации!)
-dap_offset:   dw 0               ; +4  offset буфера
-dap_segment:  dw 0               ; +6  сегмент буфера
-dap_lba_low:  dd 0               ; +8  LBA (младшие 32 бита)
-dap_lba_high: dd 0               ; +12 LBA (старшие 32 бита)
+boot_drive:     db 0             ; DL загрузочного диска
+spt:            dw 0             ; секторов на дорожке
+heads:          dw 0             ; число головок
+cur_lba:        dw 0             ; текущий LBA (для перевода в CHS)
+sectors_left:   dw 0             ; сколько секторов осталось прочитать
+buf_seg:        dw 0             ; сегмент текущего буфера
 
 ; ===================================================================
     times 510 - ($ - $$) db 0

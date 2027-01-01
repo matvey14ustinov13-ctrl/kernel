@@ -1,7 +1,7 @@
 # Simple Kernel (Rust + C + asm)
 
 Минималистичное учебное ядро для **x86_64**, написанное на Rust, C и ассемблере (NASM).
-Загружается через Legacy BIOS (INT 13h LBA), переводит процессор в 64-битный Long Mode
+Загружается через Legacy BIOS (INT 13h CHS), переводит процессор в 64-битный Long Mode
 и запускает интерактивный shell на языке **shlang** (отдельный проект
 [`matvey14ustinov13-ctrl/shlang`](https://github.com/matvey14ustinov13-ctrl/shlang),
 подключён как git-сабмодуль `shlang/`).
@@ -28,7 +28,7 @@ Hello from script
 
 ## Возможности
 
-- Загрузка через **Legacy BIOS** (собственный boot sector, INT 13h AH=42h, LBA)
+- Загрузка через **Legacy BIOS** (собственный boot sector, INT 13h CHS: AH=08h + AH=02h; работает с raw-диском/USB и El Torito ISO)
 - Переход **Real Mode → Protected Mode → Long Mode (amd64)**
 - Текстовый вывод через **VGA** (80x25, `0xB8000`) с аппаратным курсором
 - Ввод с **PS/2 клавиатуры** (опрос портов `0x60`/`0x64`, scancode set 1, Shift/CapsLock, Backspace)
@@ -201,6 +201,9 @@ bash build.sh
 
 Результат сборки — образ **`os.img`** (1 МБ): загрузочный сектор в LBA 1,
 ядро начиная с LBA 2 (смещение 1024 байта), максимум 256 секторов (128 КБ).
+Загрузчик читает ядро через CHS (`INT 13h` AH=08h/02h), поэтому образ одинаково
+работает как raw-диск/USB и в El Torito-эмуляции (ISO собирается в проекте
+[`solOS`](https://github.com/matvey14ustinov13-ctrl/solOS)).
 Ядро собирается с `-C opt-level=z`, линкуется с `--gc-sections` и rlib-библиотеками
 `core`, `alloc`, `compiler_builtins`; текущий размер — около 65 КБ.
 
@@ -229,7 +232,7 @@ qemu-system-x86_64 -drive format=raw,file=os.img -debugcon file:debug.log
 
 ```
 src/
-  boot.asm    — загрузочный сектор: LBA-чтение ядра (частями по 64 сектора),
+  boot.asm    — загрузочный сектор: CHS-чтение ядра (256 секторов),
                 переход в Protected/Long Mode
   entry.asm   — 64-битная точка входа, вызов kmain, thread_switch/thread_trampoline
   kernel.c    — аппаратный слой: VGA, порты, PS/2 клавиатура, reboot
